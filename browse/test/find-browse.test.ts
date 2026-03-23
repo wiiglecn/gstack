@@ -3,7 +3,7 @@
  */
 
 import { describe, test, expect } from 'bun:test';
-import { locateBinary } from '../src/find-browse';
+import { locateBinary, shouldUseWorkspaceBinary } from '../src/find-browse';
 import { existsSync } from 'fs';
 
 describe('locateBinary', () => {
@@ -22,24 +22,36 @@ describe('locateBinary', () => {
     }
   });
 
-  test('priority chain checks .codex, .agents, .claude markers', () => {
-    // Verify the source code implements the correct priority order.
-    // We read the function source to confirm the markers array order.
+  test('prefers workspace only when its binary version validates against shared runtime', () => {
     const src = require('fs').readFileSync(require('path').join(__dirname, '../src/find-browse.ts'), 'utf-8');
-    // The markers array should list .codex first, then .agents, then .claude
-    const markersMatch = src.match(/const markers = \[([^\]]+)\]/);
-    expect(markersMatch).not.toBeNull();
-    const markers = markersMatch![1];
-    const codexIdx = markers.indexOf('.codex');
-    const agentsIdx = markers.indexOf('.agents');
-    const claudeIdx = markers.indexOf('.claude');
-    // All three must be present
-    expect(codexIdx).toBeGreaterThanOrEqual(0);
-    expect(agentsIdx).toBeGreaterThanOrEqual(0);
-    expect(claudeIdx).toBeGreaterThanOrEqual(0);
-    // .codex before .agents before .claude
-    expect(codexIdx).toBeLessThan(agentsIdx);
-    expect(agentsIdx).toBeLessThan(claudeIdx);
+    expect(src).toContain("join(root, '.gstack', 'browse', 'dist', 'browse')");
+    expect(src).toContain("join(home, '.gstack', 'browse', 'dist', 'browse')");
+    expect(src).toContain('function isValidatedWorkspaceBinary(workspace: string, shared: string): boolean');
+    expect(src).toContain("if (!existsSync(shared)) return workspace;");
+    expect(src).toContain("if (isValidatedWorkspaceBinary(workspace, shared)) {");
+
+    const workspaceGate = src.indexOf("if (workspace && existsSync(workspace)) {");
+    const noSharedFallback = src.indexOf("if (!existsSync(shared)) return workspace;");
+    const validationGate = src.indexOf("if (isValidatedWorkspaceBinary(workspace, shared)) {");
+    const sharedFallback = src.indexOf("if (existsSync(shared)) return shared;");
+    const legacyLocalCheck = src.indexOf("const local = join(root, m, 'skills', 'gstack', 'browse', 'dist', 'browse');");
+
+    expect(workspaceGate).toBeGreaterThanOrEqual(0);
+    expect(noSharedFallback).toBeGreaterThanOrEqual(0);
+    expect(validationGate).toBeGreaterThanOrEqual(0);
+    expect(sharedFallback).toBeGreaterThanOrEqual(0);
+    expect(legacyLocalCheck).toBeGreaterThanOrEqual(0);
+    expect(workspaceGate).toBeLessThan(noSharedFallback);
+    expect(noSharedFallback).toBeLessThan(validationGate);
+    expect(validationGate).toBeLessThan(sharedFallback);
+    expect(sharedFallback).toBeLessThan(legacyLocalCheck);
+  });
+
+  test('uses workspace binary only when validation passes', () => {
+    expect(shouldUseWorkspaceBinary('abc123', 'abc123')).toBe(true);
+    expect(shouldUseWorkspaceBinary('abc123', 'def456')).toBe(false);
+    expect(shouldUseWorkspaceBinary(null, 'def456')).toBe(false);
+    expect(shouldUseWorkspaceBinary('abc123', null)).toBe(false);
   });
 
   test('function signature accepts no arguments', () => {

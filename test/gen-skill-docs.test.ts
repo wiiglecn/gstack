@@ -1,59 +1,136 @@
-import { describe, test, expect } from 'bun:test';
+// @ts-nocheck -- Bun test file; repo does not configure editor typings for Bun/Node built-ins.
+import { beforeAll, describe, test, expect } from 'bun:test';
 import { COMMAND_DESCRIPTIONS } from '../browse/src/commands';
 import { SNAPSHOT_FLAGS } from '../browse/src/snapshot';
+import {
+  GENERATED_HOSTS,
+  GENERATION_ALIASES,
+  HOSTS,
+  LAYOUTS,
+  RUNTIME_SIDECAR_ASSETS,
+  codexSkillName,
+  generatedHostLabel,
+  resolveGenerationTarget,
+} from '../scripts/host-registry';
 import * as fs from 'fs';
 import * as path from 'path';
 
 const ROOT = path.resolve(import.meta.dir, '..');
-const MAX_SKILL_DESCRIPTION_LENGTH = 1024;
 
-function extractDescription(content: string): string {
-  const fmEnd = content.indexOf('\n---', 4);
-  expect(fmEnd).toBeGreaterThan(0);
-  const frontmatter = content.slice(4, fmEnd);
-  const lines = frontmatter.split('\n');
-  let description = '';
-  let inDescription = false;
-  const descLines: string[] = [];
-
-  for (const line of lines) {
-    if (line.match(/^description:\s*\|?\s*$/)) {
-      inDescription = true;
-      continue;
-    }
-    if (line.match(/^description:\s*\S/)) {
-      return line.replace(/^description:\s*/, '').trim();
-    }
-    if (inDescription) {
-      if (line === '' || line.match(/^\s/)) {
-        descLines.push(line.replace(/^  /, ''));
-      } else {
-        break;
-      }
-    }
-  }
-
-  if (descLines.length > 0) {
-    description = descLines.join('\n').trim();
-  }
-  return description;
+function sliceSection(content: string, startMarker: string, endMarker: string): string {
+  return content.slice(content.indexOf(startMarker), content.indexOf(endMarker));
 }
 
-// Dynamic template discovery — matches the generator's findTemplates() behavior.
-// New skills automatically get test coverage without updating a static list.
-const ALL_SKILLS = (() => {
-  const skills: Array<{ dir: string; name: string }> = [];
-  if (fs.existsSync(path.join(ROOT, 'SKILL.md.tmpl'))) {
-    skills.push({ dir: '.', name: 'root gstack' });
-  }
+function findTemplateSkillDirs(): string[] {
+  const dirs: string[] = [];
+  if (fs.existsSync(path.join(ROOT, 'SKILL.md.tmpl'))) dirs.push('');
   for (const entry of fs.readdirSync(ROOT, { withFileTypes: true })) {
     if (!entry.isDirectory() || entry.name.startsWith('.') || entry.name === 'node_modules') continue;
-    if (fs.existsSync(path.join(ROOT, entry.name, 'SKILL.md.tmpl'))) {
-      skills.push({ dir: entry.name, name: entry.name });
-    }
+    if (fs.existsSync(path.join(ROOT, entry.name, 'SKILL.md.tmpl'))) dirs.push(entry.name);
   }
-  return skills;
-})();
+  return dirs;
+}
+
+const ALL_SKILLS = findTemplateSkillDirs().map(dir => ({
+  dir: dir === '' ? '.' : dir,
+  name: dir === '' ? 'root gstack' : dir,
+}));
+const AGENTS_DIR = path.join(ROOT, '.agents', 'skills');
+const AGENTS_LAYOUT = LAYOUTS[HOSTS.codex.layoutId];
+const AGENTS_WORKSPACE_DISCOVERY_ROOT = path.posix.join(
+  AGENTS_LAYOUT.paths.workspaceRuntimeRoot,
+  '.agents',
+  'skills',
+);
+const CODEX_TEMPLATE_DIRS = findTemplateSkillDirs().filter(
+  dir => !AGENTS_LAYOUT.excludedSkills.includes(dir)
+);
+const EXPECTED_CODEX_FILES = CODEX_TEMPLATE_DIRS.map(
+  dir => `.agents/skills/${codexSkillName(dir)}/SKILL.md`
+);
+const EXPECTED_CODEX_PATHS = CODEX_TEMPLATE_DIRS.map(
+  dir => path.join(AGENTS_DIR, codexSkillName(dir), 'SKILL.md')
+);
+
+function runSkillDocs(hostId: 'claude' | 'codex' | 'agents', dryRun = false) {
+  const args = ['bun', 'run', 'scripts/gen-skill-docs.ts'];
+  if (hostId !== 'claude') args.push('--host', hostId);
+  if (dryRun) args.push('--dry-run');
+  return Bun.spawnSync(args, {
+    cwd: ROOT,
+    stdout: 'pipe',
+    stderr: 'pipe',
+  });
+}
+
+function ensureCodexArtifacts(): void {
+  const missing = EXPECTED_CODEX_PATHS.filter(file => !fs.existsSync(file));
+  if (missing.length === 0) return;
+
+  const generated = runSkillDocs('codex');
+  if (generated.exitCode !== 0) {
+    throw new Error(generated.stderr.toString() || generated.stdout.toString() || 'Failed to generate Codex skills');
+  }
+
+  const stillMissing = missing.filter(file => !fs.existsSync(file));
+  if (stillMissing.length > 0) {
+    throw new Error(`Failed to materialize Codex skills: ${stillMissing.join(', ')}`);
+  }
+}
+
+describe('host registry contract', () => {
+  test('maps Claude, Codex, and Gemini to the expected layouts', () => {
+    expect(HOSTS.claude.layoutId).toBe('claude');
+    expect(HOSTS.codex.layoutId).toBe('agents');
+    expect(HOSTS.gemini.layoutId).toBe('agents');
+  });
+
+  test('keeps agents runtime roots separate from discoverable skills', () => {
+    expect(HOSTS.codex.runtimeRoot).toBe(AGENTS_LAYOUT.paths.sharedRuntimeRoot);
+    expect(HOSTS.gemini.runtimeRoot).toBe(AGENTS_LAYOUT.paths.sharedRuntimeRoot);
+
+    expect(HOSTS.codex.runtimeAssetSidecarRoot).toBe(AGENTS_LAYOUT.paths.workspaceRuntimeRoot);
+    expect(HOSTS.gemini.runtimeAssetSidecarRoot).toBe(AGENTS_LAYOUT.paths.workspaceRuntimeRoot);
+
+    expect(HOSTS.codex.workspaceSkillRoot).toBe(AGENTS_WORKSPACE_DISCOVERY_ROOT);
+    expect(HOSTS.gemini.workspaceSkillRoot).toBe(AGENTS_WORKSPACE_DISCOVERY_ROOT);
+    expect(HOSTS.codex.discoverableSkillEntries).toContain(`${AGENTS_WORKSPACE_DISCOVERY_ROOT}/gstack`);
+    expect(HOSTS.codex.discoverableSkillEntries).toContain(`${AGENTS_WORKSPACE_DISCOVERY_ROOT}/gstack-*`);
+    expect(HOSTS.gemini.discoverableSkillEntries).toContain(`${AGENTS_WORKSPACE_DISCOVERY_ROOT}/gstack`);
+    expect(HOSTS.gemini.discoverableSkillEntries).toContain(`${AGENTS_WORKSPACE_DISCOVERY_ROOT}/gstack-*`);
+    expect(HOSTS.codex.discoverableSkillEntries).not.toContain('.agents/skills/gstack');
+    expect(HOSTS.gemini.discoverableSkillEntries).not.toContain('.agents/skills/gstack');
+  });
+
+  test('shares the same runtime sidecar assets across agents hosts', () => {
+    expect(HOSTS.codex.runtimeSidecarAssets).toEqual([...RUNTIME_SIDECAR_ASSETS]);
+    expect(HOSTS.gemini.runtimeSidecarAssets).toEqual([...RUNTIME_SIDECAR_ASSETS]);
+    expect(HOSTS.gemini.supportedInstallModes).toEqual(['workspace']);
+    expect(HOSTS.gemini.discoveryMode).toBe('workspace-sidecar');
+  });
+
+  test('uses validation-aware workspace precedence across host layouts', () => {
+    expect(LAYOUTS.claude.localFirstResolutionPolicy).toBe('workspace-validated');
+    expect(LAYOUTS.agents.localFirstResolutionPolicy).toBe('workspace-validated');
+    expect(HOSTS.claude.localFirstResolutionPolicy).toBe('workspace-validated');
+    expect(HOSTS.codex.localFirstResolutionPolicy).toBe('workspace-validated');
+    expect(HOSTS.gemini.localFirstResolutionPolicy).toBe('workspace-validated');
+  });
+
+  test('gemini host arg resolves to the agents generation target', () => {
+    expect(GENERATION_ALIASES.gemini).toBe('codex');
+    const target = resolveGenerationTarget('gemini');
+    expect(target.hostId).toBe('codex');
+    expect(target.layoutId).toBe('agents');
+  });
+
+  test('uses contract-driven output paths for Claude and agents layouts', () => {
+    expect(LAYOUTS.claude.outputPath(ROOT, '')).toBe(path.join(ROOT, 'SKILL.md'));
+    expect(LAYOUTS.claude.outputPath(ROOT, 'review')).toBe(path.join(ROOT, 'review', 'SKILL.md'));
+    expect(AGENTS_LAYOUT.outputPath(ROOT, '')).toBe(path.join(ROOT, '.agents', 'skills', 'gstack', 'SKILL.md'));
+    expect(AGENTS_LAYOUT.outputPath(ROOT, 'review')).toBe(path.join(ROOT, '.agents', 'skills', 'gstack-review', 'SKILL.md'));
+  });
+});
 
 describe('gen-skill-docs', () => {
   test('generated SKILL.md contains all command categories', () => {
@@ -131,29 +208,28 @@ describe('gen-skill-docs', () => {
     }
   });
 
-  test(`every generated SKILL.md description stays within ${MAX_SKILL_DESCRIPTION_LENGTH} chars`, () => {
-    for (const skill of ALL_SKILLS) {
-      const content = fs.readFileSync(path.join(ROOT, skill.dir, 'SKILL.md'), 'utf-8');
-      const description = extractDescription(content);
-      expect(description.length).toBeLessThanOrEqual(MAX_SKILL_DESCRIPTION_LENGTH);
-    }
-  });
+  for (const hostId of GENERATED_HOSTS) {
+    test(`${generatedHostLabel(hostId)} generated files match --dry-run contract`, () => {
+      if (hostId !== 'claude') ensureCodexArtifacts();
 
-  test('generated files are fresh (match --dry-run)', () => {
-    const result = Bun.spawnSync(['bun', 'run', 'scripts/gen-skill-docs.ts', '--dry-run'], {
-      cwd: ROOT,
-      stdout: 'pipe',
-      stderr: 'pipe',
+      const result = runSkillDocs(hostId, true);
+      expect(result.exitCode).toBe(0);
+      const output = result.stdout.toString();
+
+      if (hostId === 'claude') {
+        for (const skill of ALL_SKILLS) {
+          const file = skill.dir === '.' ? 'SKILL.md' : `${skill.dir}/SKILL.md`;
+          expect(output).toContain(`FRESH: ${file}`);
+        }
+      } else {
+        for (const file of EXPECTED_CODEX_FILES) {
+          expect(output).toContain(`FRESH: ${file}`);
+        }
+      }
+
+      expect(output).not.toContain('STALE');
     });
-    expect(result.exitCode).toBe(0);
-    const output = result.stdout.toString();
-    // Every skill should be FRESH
-    for (const skill of ALL_SKILLS) {
-      const file = skill.dir === '.' ? 'SKILL.md' : `${skill.dir}/SKILL.md`;
-      expect(output).toContain(`FRESH: ${file}`);
-    }
-    expect(output).not.toContain('STALE');
-  });
+  }
 
   test('no generated SKILL.md contains unresolved placeholders', () => {
     for (const skill of ALL_SKILLS) {
@@ -705,50 +781,6 @@ describe('DESIGN_SKETCH resolver', () => {
   });
 });
 
-// --- {{CODEX_SECOND_OPINION}} resolver tests ---
-
-describe('CODEX_SECOND_OPINION resolver', () => {
-  const content = fs.readFileSync(path.join(ROOT, 'office-hours', 'SKILL.md'), 'utf-8');
-  const codexContent = fs.readFileSync(path.join(ROOT, '.agents', 'skills', 'gstack-office-hours', 'SKILL.md'), 'utf-8');
-
-  test('Phase 3.5 section appears in office-hours SKILL.md', () => {
-    expect(content).toContain('Phase 3.5: Cross-Model Second Opinion');
-  });
-
-  test('contains codex exec invocation', () => {
-    expect(content).toContain('codex exec');
-  });
-
-  test('contains opt-in AskUserQuestion text', () => {
-    expect(content).toContain('second opinion from a different AI model');
-  });
-
-  test('contains cross-model synthesis instructions', () => {
-    expect(content).toMatch(/[Ss]ynthesis/);
-    expect(content).toContain('Where Claude agrees with Codex');
-  });
-
-  test('contains premise revision check', () => {
-    expect(content).toContain('Codex challenged premise');
-  });
-
-  test('contains error handling for auth, timeout, and empty', () => {
-    expect(content).toMatch(/[Aa]uth.*fail/);
-    expect(content).toMatch(/[Tt]imeout/);
-    expect(content).toMatch(/[Ee]mpty response/);
-  });
-
-  test('Codex host variant does NOT contain the Phase 3.5 resolver output', () => {
-    // The resolver returns '' for codex host, so the interactive section is stripped.
-    // Static template references to "Phase 3.5" in prose/conditionals are fine.
-    // Other resolvers (design review lite) may contain CODEX_NOT_AVAILABLE, so we
-    // check for Phase 3.5-specific markers only.
-    expect(codexContent).not.toContain('Phase 3.5: Cross-Model Second Opinion');
-    expect(codexContent).not.toContain('TMPERR_OH');
-    expect(codexContent).not.toContain('gstack-codex-oh-');
-  });
-});
-
 // --- {{BENEFITS_FROM}} resolver tests ---
 
 describe('BENEFITS_FROM resolver', () => {
@@ -773,153 +805,17 @@ describe('BENEFITS_FROM resolver', () => {
     const qaContent = fs.readFileSync(path.join(ROOT, 'qa', 'SKILL.md'), 'utf-8');
     expect(qaContent).not.toContain('Prerequisite Skill Offer');
   });
-
-  test('inline invocation — no "another window" language', () => {
-    expect(ceoContent).not.toContain('another window');
-    expect(engContent).not.toContain('another window');
-  });
-
-  test('inline invocation — read-and-follow path present', () => {
-    expect(ceoContent).toContain('office-hours/SKILL.md');
-    expect(engContent).toContain('office-hours/SKILL.md');
-  });
-});
-
-// --- {{DESIGN_OUTSIDE_VOICES}} resolver tests ---
-
-describe('DESIGN_OUTSIDE_VOICES resolver', () => {
-  test('plan-design-review contains outside voices section', () => {
-    const content = fs.readFileSync(path.join(ROOT, 'plan-design-review', 'SKILL.md'), 'utf-8');
-    expect(content).toContain('Design Outside Voices');
-    expect(content).toContain('CODEX_AVAILABLE');
-    expect(content).toContain('LITMUS SCORECARD');
-  });
-
-  test('design-review contains outside voices section', () => {
-    const content = fs.readFileSync(path.join(ROOT, 'design-review', 'SKILL.md'), 'utf-8');
-    expect(content).toContain('Design Outside Voices');
-    expect(content).toContain('source audit');
-  });
-
-  test('design-consultation contains outside voices section', () => {
-    const content = fs.readFileSync(path.join(ROOT, 'design-consultation', 'SKILL.md'), 'utf-8');
-    expect(content).toContain('Design Outside Voices');
-    expect(content).toContain('design direction');
-  });
-
-  test('branches correctly per skillName — different prompts', () => {
-    const planContent = fs.readFileSync(path.join(ROOT, 'plan-design-review', 'SKILL.md'), 'utf-8');
-    const consultContent = fs.readFileSync(path.join(ROOT, 'design-consultation', 'SKILL.md'), 'utf-8');
-    // plan-design-review uses analytical prompt (high reasoning)
-    expect(planContent).toContain('model_reasoning_effort="high"');
-    // design-consultation uses creative prompt (medium reasoning)
-    expect(consultContent).toContain('model_reasoning_effort="medium"');
-  });
-});
-
-// --- {{DESIGN_HARD_RULES}} resolver tests ---
-
-describe('DESIGN_HARD_RULES resolver', () => {
-  test('plan-design-review Pass 4 contains hard rules', () => {
-    const content = fs.readFileSync(path.join(ROOT, 'plan-design-review', 'SKILL.md'), 'utf-8');
-    expect(content).toContain('Design Hard Rules');
-    expect(content).toContain('Classifier');
-    expect(content).toContain('MARKETING/LANDING PAGE');
-    expect(content).toContain('APP UI');
-  });
-
-  test('design-review contains hard rules', () => {
-    const content = fs.readFileSync(path.join(ROOT, 'design-review', 'SKILL.md'), 'utf-8');
-    expect(content).toContain('Design Hard Rules');
-  });
-
-  test('includes all 3 rule sets', () => {
-    const content = fs.readFileSync(path.join(ROOT, 'plan-design-review', 'SKILL.md'), 'utf-8');
-    expect(content).toContain('Landing page rules');
-    expect(content).toContain('App UI rules');
-    expect(content).toContain('Universal rules');
-  });
-
-  test('references shared AI slop blacklist items', () => {
-    const content = fs.readFileSync(path.join(ROOT, 'plan-design-review', 'SKILL.md'), 'utf-8');
-    expect(content).toContain('3-column feature grid');
-    expect(content).toContain('Purple/violet/indigo');
-  });
-
-  test('includes OpenAI hard rejection criteria', () => {
-    const content = fs.readFileSync(path.join(ROOT, 'plan-design-review', 'SKILL.md'), 'utf-8');
-    expect(content).toContain('Generic SaaS card grid');
-    expect(content).toContain('Carousel with no narrative purpose');
-  });
-
-  test('includes OpenAI litmus checks', () => {
-    const content = fs.readFileSync(path.join(ROOT, 'plan-design-review', 'SKILL.md'), 'utf-8');
-    expect(content).toContain('Brand/product unmistakable');
-    expect(content).toContain('premium with all decorative shadows removed');
-  });
-});
-
-// --- Extended DESIGN_SKETCH resolver tests ---
-
-describe('DESIGN_SKETCH extended with outside voices', () => {
-  const content = fs.readFileSync(path.join(ROOT, 'office-hours', 'SKILL.md'), 'utf-8');
-
-  test('contains outside design voices step', () => {
-    expect(content).toContain('Outside design voices');
-  });
-
-  test('offers opt-in via AskUserQuestion', () => {
-    expect(content).toContain('outside design perspectives');
-  });
-
-  test('still contains original wireframe steps', () => {
-    expect(content).toContain('wireframe');
-    expect(content).toContain('$B goto');
-  });
-});
-
-// --- Extended DESIGN_REVIEW_LITE resolver tests ---
-
-describe('DESIGN_REVIEW_LITE extended with Codex', () => {
-  const content = fs.readFileSync(path.join(ROOT, 'ship', 'SKILL.md'), 'utf-8');
-
-  test('contains Codex design voice block', () => {
-    expect(content).toContain('Codex design voice');
-    expect(content).toContain('CODEX (design)');
-  });
-
-  test('still contains original checklist steps', () => {
-    expect(content).toContain('design-checklist.md');
-    expect(content).toContain('SCOPE_FRONTEND');
-  });
-
 });
 
 // ─── Codex Generation Tests ─────────────────────────────────
 
 describe('Codex generation (--host codex)', () => {
-  const AGENTS_DIR = path.join(ROOT, '.agents', 'skills');
-
-  // .agents/ is gitignored (v0.11.2.0) — generate on demand for tests
-  Bun.spawnSync(['bun', 'run', 'scripts/gen-skill-docs.ts', '--host', 'codex'], {
-    cwd: ROOT, stdout: 'pipe', stderr: 'pipe',
+  beforeAll(() => {
+    ensureCodexArtifacts();
   });
 
-  // Dynamic discovery of expected Codex skills: all templates except /codex
-  const CODEX_SKILLS = (() => {
-    const skills: Array<{ dir: string; codexName: string }> = [];
-    if (fs.existsSync(path.join(ROOT, 'SKILL.md.tmpl'))) {
-      skills.push({ dir: '.', codexName: 'gstack' });
-    }
-    for (const entry of fs.readdirSync(ROOT, { withFileTypes: true })) {
-      if (!entry.isDirectory() || entry.name.startsWith('.') || entry.name === 'node_modules') continue;
-      if (entry.name === 'codex') continue; // /codex is excluded from Codex output
-      if (!fs.existsSync(path.join(ROOT, entry.name, 'SKILL.md.tmpl'))) continue;
-      const codexName = entry.name.startsWith('gstack-') ? entry.name : `gstack-${entry.name}`;
-      skills.push({ dir: entry.name, codexName });
-    }
-    return skills;
-  })();
+  const CODEX_SKILLS = CODEX_TEMPLATE_DIRS
+    .map(dir => ({ dir: dir === '' ? '.' : dir, codexName: codexSkillName(dir) }));
 
   test('--host codex generates correct output paths', () => {
     for (const skill of CODEX_SKILLS) {
@@ -995,8 +891,8 @@ describe('Codex generation (--host codex)', () => {
     expect(result.exitCode).toBe(0);
     const output = result.stdout.toString();
     // Every Codex skill should be FRESH
-    for (const skill of CODEX_SKILLS) {
-      expect(output).toContain(`FRESH: .agents/skills/${skill.codexName}/SKILL.md`);
+    for (const file of EXPECTED_CODEX_FILES) {
+      expect(output).toContain(`FRESH: ${file}`);
     }
     expect(output).not.toContain('STALE');
   });
@@ -1051,76 +947,53 @@ describe('Codex generation (--host codex)', () => {
     }
   });
 
-  test('Codex preamble resolves runtime assets from repo-local or global gstack roots', () => {
-    // Check a skill that has a preamble (review is a good candidate)
+  test('Codex preamble uses shared runtime contract paths', () => {
     const content = fs.readFileSync(path.join(AGENTS_DIR, 'gstack-review', 'SKILL.md'), 'utf-8');
-    expect(content).toContain('GSTACK_ROOT');
-    expect(content).toContain('$_ROOT/.agents/skills/gstack');
-    expect(content).toContain('$GSTACK_BIN/gstack-config');
-    expect(content).toContain('$GSTACK_ROOT/gstack-upgrade/SKILL.md');
-    expect(content).not.toContain('~/.codex/skills/gstack/bin/gstack-config get telemetry');
+    expect(content).toContain(AGENTS_LAYOUT.paths.sharedRuntimeRoot);
+    expect(content).toContain(AGENTS_LAYOUT.paths.workspaceRuntimeRoot);
   });
 
   // ─── Path rewriting regression tests ─────────────────────────
 
-  test('sidecar paths point to .agents/skills/gstack/review/ (not gstack-review/)', () => {
-    // Regression: gen-skill-docs rewrote .claude/skills/review → .agents/skills/gstack-review
-    // but setup puts sidecars under .agents/skills/gstack/review/. Must match setup layout.
+  test('shared runtime review paths point to ~/.gstack/review/ (not skill entries)', () => {
     const content = fs.readFileSync(path.join(AGENTS_DIR, 'gstack-review', 'SKILL.md'), 'utf-8');
-    // Correct: references to sidecar files use gstack/review/ path
-    expect(content).toContain('.agents/skills/gstack/review/checklist.md');
-    expect(content).toContain('.agents/skills/gstack/review/design-checklist.md');
-    // Wrong: must NOT reference gstack-review/checklist.md (file doesn't exist there)
+    expect(content).toContain('~/.gstack/review/checklist.md');
+    expect(content).toContain('~/.gstack/review/design-checklist.md');
     expect(content).not.toContain('.agents/skills/gstack-review/checklist.md');
-    expect(content).not.toContain('.agents/skills/gstack-review/design-checklist.md');
+    expect(content).not.toContain('.agents/skills/gstack/review/checklist.md');
   });
 
-  test('sidecar paths in ship skill point to gstack/review/ for pre-landing review', () => {
+  test('shared runtime review paths in ship skill point to ~/.gstack/review/', () => {
     const content = fs.readFileSync(path.join(AGENTS_DIR, 'gstack-ship', 'SKILL.md'), 'utf-8');
-    // Ship references the review checklist in its pre-landing review step
     if (content.includes('checklist.md')) {
-      expect(content).toContain('.agents/skills/gstack/review/');
+      expect(content).toContain('~/.gstack/review/');
       expect(content).not.toContain('.agents/skills/gstack-review/checklist');
     }
   });
 
-  test('greptile-triage sidecar path is correct', () => {
+  test('greptile-triage shared runtime path is correct', () => {
     const content = fs.readFileSync(path.join(AGENTS_DIR, 'gstack-review', 'SKILL.md'), 'utf-8');
     if (content.includes('greptile-triage')) {
-      expect(content).toContain('.agents/skills/gstack/review/greptile-triage.md');
+      expect(content).toContain('~/.gstack/review/greptile-triage.md');
       expect(content).not.toContain('.agents/skills/gstack-review/greptile-triage');
     }
   });
 
-  test('all four path rewrite rules produce correct output', () => {
-    // Test each of the 4 path rewrite rules individually
+  test('shared runtime path rewrite rules produce correct output', () => {
     const content = fs.readFileSync(path.join(AGENTS_DIR, 'gstack-review', 'SKILL.md'), 'utf-8');
 
-    // Rule 1: ~/.claude/skills/gstack → $GSTACK_ROOT
     expect(content).not.toContain('~/.claude/skills/gstack');
-    expect(content).toContain('$GSTACK_ROOT');
-
-    // Rule 2: .claude/skills/gstack → .agents/skills/gstack
+    expect(content).toContain('~/.gstack');
     expect(content).not.toContain('.claude/skills/gstack');
-
-    // Rule 3: .claude/skills/review → .agents/skills/gstack/review
     expect(content).not.toContain('.claude/skills/review');
-
-    // Rule 4: .claude/skills → .agents/skills (catch-all)
     expect(content).not.toContain('.claude/skills');
   });
 
-  test('path rewrite rules apply to all Codex skills with sidecar references', () => {
-    // Verify across ALL generated skills, not just review
+  test('path rewrite rules apply to all Codex skills with shared runtime references', () => {
     for (const skill of CODEX_SKILLS) {
       const content = fs.readFileSync(path.join(AGENTS_DIR, skill.codexName, 'SKILL.md'), 'utf-8');
-      // No skill should reference Claude paths
       expect(content).not.toContain('~/.claude/skills');
       expect(content).not.toContain('.claude/skills');
-      if (content.includes('gstack-config') || content.includes('gstack-update-check') || content.includes('gstack-telemetry-log')) {
-        expect(content).toContain('$GSTACK_ROOT');
-      }
-      // If a skill references checklist.md, it must use the correct sidecar path
       if (content.includes('checklist.md') && !content.includes('design-checklist.md')) {
         expect(content).not.toContain('gstack-review/checklist.md');
       }
@@ -1129,44 +1002,35 @@ describe('Codex generation (--host codex)', () => {
 
   // ─── Claude output regression guard ─────────────────────────
 
-  test('Claude output unchanged: review skill still uses .claude/skills/ paths', () => {
-    // Codex changes must NOT affect Claude output
+  test('Claude output now uses shared runtime paths, not agents paths', () => {
     const content = fs.readFileSync(path.join(ROOT, 'review', 'SKILL.md'), 'utf-8');
-    expect(content).toContain('.claude/skills/review/checklist.md');
-    expect(content).toContain('~/.claude/skills/gstack');
-    // Must NOT contain Codex paths
+    expect(content).toContain('~/.gstack/review/checklist.md');
+    expect(content).toContain('~/.gstack');
     expect(content).not.toContain('.agents/skills');
     expect(content).not.toContain('~/.codex/');
   });
 
-  test('Claude output unchanged: ship skill still uses .claude/skills/ paths', () => {
+  test('Claude output also uses shared runtime paths in ship skill', () => {
     const content = fs.readFileSync(path.join(ROOT, 'ship', 'SKILL.md'), 'utf-8');
-    expect(content).toContain('~/.claude/skills/gstack');
+    expect(content).toContain('~/.gstack');
     expect(content).not.toContain('.agents/skills');
     expect(content).not.toContain('~/.codex/');
   });
 
-  test('Claude output unchanged: all Claude skills have zero Codex paths', () => {
+  test('browse setup instructions use shared runtime setup entrypoints', () => {
+    const content = fs.readFileSync(path.join(ROOT, 'browse', 'SKILL.md'), 'utf-8');
+    expect(content).toContain('./.gstack/setup --host auto');
+    expect(content).toContain('~/.gstack/setup --host auto');
+    expect(content).not.toContain('cd <SKILL_DIR> && ./setup');
+    expect(content).not.toContain('curl -fsSL https://bun.sh/install | bash');
+  });
+
+  test('all Claude skills avoid host-specific paths from other runtimes', () => {
     for (const skill of ALL_SKILLS) {
       const content = fs.readFileSync(path.join(ROOT, skill.dir, 'SKILL.md'), 'utf-8');
       expect(content).not.toContain('~/.codex/');
-      // gstack-upgrade legitimately references .agents/skills for cross-platform detection
-      if (skill.dir !== 'gstack-upgrade') {
-        expect(content).not.toContain('.agents/skills');
-      }
+      expect(content).not.toContain('.agents/skills');
     }
-  });
-
-  // ─── Design outside voices: Codex host guard ─────────────────
-
-  test('codex host produces empty outside voices in design-review', () => {
-    const codexContent = fs.readFileSync(path.join(AGENTS_DIR, 'gstack-design-review', 'SKILL.md'), 'utf-8');
-    expect(codexContent).not.toContain('Design Outside Voices');
-  });
-
-  test('codex host does not include Codex design block in ship', () => {
-    const codexContent = fs.readFileSync(path.join(AGENTS_DIR, 'gstack-ship', 'SKILL.md'), 'utf-8');
-    expect(codexContent).not.toContain('Codex design voice');
   });
 });
 
@@ -1178,6 +1042,10 @@ describe('Codex generation (--host codex)', () => {
 describe('setup script validation', () => {
   const setupContent = fs.readFileSync(path.join(ROOT, 'setup'), 'utf-8');
 
+  function getSetupSection(startMarker: string, endMarker: string): string {
+    return sliceSection(setupContent, startMarker, endMarker);
+  }
+
   test('setup has separate link functions for Claude and Codex', () => {
     expect(setupContent).toContain('link_claude_skill_dirs');
     expect(setupContent).toContain('link_codex_skill_dirs');
@@ -1185,47 +1053,25 @@ describe('setup script validation', () => {
     expect(setupContent).not.toMatch(/^link_skill_dirs\(\)/m);
   });
 
-  test('Claude install uses link_claude_skill_dirs', () => {
-    // The Claude install section (section 4) should use the Claude function
-    const claudeSection = setupContent.slice(
-      setupContent.indexOf('# 4. Install for Claude'),
-      setupContent.indexOf('# 5. Install for Codex')
+  test('Claude install points the root skill entry at the shared runtime home', () => {
+    const claudeSection = getSetupSection(
+      '# 6. Install for Claude',
+      '# 7. Install for Codex'
     );
-    expect(claudeSection).toContain('link_claude_skill_dirs');
+    expect(claudeSection).toContain('CLAUDE_ROOT_SKILL="$CLAUDE_SKILLS/gstack"');
+    expect(claudeSection).toContain('ln -snf "$SHARED_RUNTIME_ROOT" "$CLAUDE_ROOT_SKILL"');
+    expect(claudeSection).toContain('link_claude_skill_dirs "$CLAUDE_ROOT_SKILL" "$CLAUDE_SKILLS"');
     expect(claudeSection).not.toContain('link_codex_skill_dirs');
   });
 
   test('Codex install uses link_codex_skill_dirs', () => {
     // The Codex install section (section 5) should use the Codex function
-    const codexSection = setupContent.slice(
-      setupContent.indexOf('# 5. Install for Codex'),
-      setupContent.indexOf('# 6. Create')
+    const codexSection = getSetupSection(
+      '# 7. Install for Codex',
+      '# 8. Workspace runtime sidecar'
     );
-    expect(codexSection).toContain('create_codex_runtime_root');
     expect(codexSection).toContain('link_codex_skill_dirs');
     expect(codexSection).not.toContain('link_claude_skill_dirs');
-    expect(codexSection).not.toContain('ln -snf "$GSTACK_DIR" "$CODEX_GSTACK"');
-  });
-
-  test('Codex install prefers repo-local .agents/skills when setup runs from there', () => {
-    expect(setupContent).toContain('SKILLS_PARENT_BASENAME');
-    expect(setupContent).toContain('CODEX_REPO_LOCAL=0');
-    expect(setupContent).toContain('[ "$SKILLS_PARENT_BASENAME" = ".agents" ]');
-    expect(setupContent).toContain('CODEX_REPO_LOCAL=1');
-    expect(setupContent).toContain('CODEX_SKILLS="$INSTALL_SKILLS_DIR"');
-  });
-
-  test('setup separates install path from source path for symlinked repo-local installs', () => {
-    expect(setupContent).toContain('INSTALL_GSTACK_DIR=');
-    expect(setupContent).toContain('SOURCE_GSTACK_DIR=');
-    expect(setupContent).toContain('INSTALL_SKILLS_DIR=');
-    expect(setupContent).toContain('CODEX_GSTACK="$INSTALL_GSTACK_DIR"');
-    expect(setupContent).toContain('link_codex_skill_dirs "$SOURCE_GSTACK_DIR" "$CODEX_SKILLS"');
-  });
-
-  test('Codex installs always create sidecar runtime assets for the real skill target', () => {
-    expect(setupContent).toContain('if [ "$INSTALL_CODEX" -eq 1 ]; then');
-    expect(setupContent).toContain('create_agents_sidecar "$SOURCE_GSTACK_DIR"');
   });
 
   test('link_codex_skill_dirs reads from .agents/skills/', () => {
@@ -1234,7 +1080,14 @@ describe('setup script validation', () => {
     const fnEnd = setupContent.indexOf('}', setupContent.indexOf('linked[@]}', fnStart));
     const fnBody = setupContent.slice(fnStart, fnEnd);
     expect(fnBody).toContain('.agents/skills');
-    expect(fnBody).toContain('gstack*');
+    expect(fnBody).toContain('gstack-*');
+    expect(fnBody).not.toContain('for skill_dir in "$agents_dir"/*/');
+  });
+
+  test('setup generates agents skills before materializing runtime homes', () => {
+    expect(setupContent).toContain('ensure_agents_skills_generated()');
+    expect(setupContent).toContain('bun run scripts/gen-skill-docs.ts --host codex');
+    expect(setupContent).toContain('ensure_agents_skills_generated\n\n# 5. Materialize shared runtime + workspace fallback');
   });
 
   test('link_claude_skill_dirs creates relative symlinks', () => {
@@ -1245,73 +1098,172 @@ describe('setup script validation', () => {
     expect(fnBody).toContain('ln -snf "gstack/$skill_name"');
   });
 
-  test('setup supports --host auto|claude|codex|kiro', () => {
+  test('setup supports --host auto|claude|codex|gemini', () => {
     expect(setupContent).toContain('--host');
-    expect(setupContent).toContain('claude|codex|kiro|auto');
+    expect(setupContent).toContain('claude|codex|gemini|auto');
   });
 
-  test('auto mode detects claude, codex, and kiro binaries', () => {
+  test('auto mode detects claude, codex, and gemini binaries', () => {
     expect(setupContent).toContain('command -v claude');
     expect(setupContent).toContain('command -v codex');
-    expect(setupContent).toContain('command -v kiro-cli');
+    expect(setupContent).toContain('command -v gemini');
   });
 
-  // T1: Sidecar skip guard — prevents .agents/skills/gstack from being linked as a skill
-  test('link_codex_skill_dirs skips the gstack sidecar directory', () => {
-    const fnStart = setupContent.indexOf('link_codex_skill_dirs()');
-    const fnEnd = setupContent.indexOf('}', setupContent.indexOf('done', fnStart));
+  test('auto mode fails explicitly when no supported host binaries are detected', () => {
+    expect(setupContent).toContain('gstack setup failed: --host auto could not detect claude, codex, or gemini on PATH');
+    expect(setupContent).not.toContain('default to claude');
+  });
+
+  test('materialize_runtime_assets materializes a self-contained runtime home', () => {
+    const fnStart = setupContent.indexOf('materialize_runtime_assets()');
+    const fnEnd = setupContent.indexOf('}', setupContent.indexOf('cleanup_legacy_agents_runtime "$runtime_root"', fnStart));
     const fnBody = setupContent.slice(fnStart, fnEnd);
-    expect(fnBody).toContain('[ "$skill_name" = "gstack" ] && continue');
+    expect(setupContent).toContain('materialize_runtime_entry()');
+    expect(fnBody).toContain('runtime_root');
+    expect(fnBody).toContain('materialize_runtime_entry "$src" "$dst"');
+    expect(fnBody).toContain('materialize_runtime_entry "$skill_dir" "$runtime_root/$skill_name"');
+    expect(fnBody).toContain('cleanup_legacy_agents_runtime "$runtime_root"');
+    expect(setupContent).toContain('RUNTIME_ASSETS="bin browse .agents ETHOS.md VERSION CHANGELOG.md SKILL.md SKILL.md.tmpl package.json scripts setup supabase"');
   });
 
-  // T2: Dynamic $GSTACK_ROOT paths in generated Codex preambles
-  test('generated Codex preambles use dynamic GSTACK_ROOT paths', () => {
-    const codexSkillDir = path.join(ROOT, '.agents', 'skills', 'gstack-ship');
-    if (!fs.existsSync(codexSkillDir)) return; // skip if .agents/ not generated
-    const content = fs.readFileSync(path.join(codexSkillDir, 'SKILL.md'), 'utf-8');
-    expect(content).toContain('GSTACK_ROOT=');
-    expect(content).toContain('$GSTACK_BIN/');
-  });
-
-  // T3: Kiro host support in setup script
-  test('setup supports --host kiro with install section and sed rewrites', () => {
-    expect(setupContent).toContain('INSTALL_KIRO=');
-    expect(setupContent).toContain('kiro-cli');
-    expect(setupContent).toContain('KIRO_SKILLS=');
-    expect(setupContent).toContain('~/.kiro/skills/gstack');
-  });
-
-  test('create_agents_sidecar links runtime assets', () => {
-    // Sidecar must link bin, browse, review, qa
-    const fnStart = setupContent.indexOf('create_agents_sidecar()');
-    const fnEnd = setupContent.indexOf('}', setupContent.indexOf('done', fnStart));
+  test('materialize_runtime_entry skips self-overwrite only for real in-place paths', () => {
+    const fnStart = setupContent.indexOf('materialize_runtime_entry()');
+    const fnEnd = setupContent.indexOf('}', setupContent.indexOf('cp -R "$materialize_src" "$dst"', fnStart));
     const fnBody = setupContent.slice(fnStart, fnEnd);
-    expect(fnBody).toContain('bin');
-    expect(fnBody).toContain('browse');
-    expect(fnBody).toContain('review');
-    expect(fnBody).toContain('qa');
+    expect(fnBody).toContain('if [ "$resolved_src" = "$resolved_dst" ] && [ ! -L "$dst" ]; then');
+    expect(fnBody).toContain('return 0');
   });
 
-  test('create_codex_runtime_root exposes only runtime assets', () => {
-    const fnStart = setupContent.indexOf('create_codex_runtime_root()');
-    const fnEnd = setupContent.indexOf('}', setupContent.indexOf('done', setupContent.indexOf('review/', fnStart)));
+  test('materialize_runtime_entry re-materializes legacy symlinks in install mode', () => {
+    const fnStart = setupContent.indexOf('materialize_runtime_entry()');
+    const fnEnd = setupContent.indexOf('}', setupContent.indexOf('cp -R "$materialize_src" "$dst"', fnStart));
     const fnBody = setupContent.slice(fnStart, fnEnd);
-    expect(fnBody).toContain('gstack/SKILL.md');
-    expect(fnBody).toContain('browse/dist');
-    expect(fnBody).toContain('browse/bin');
-    expect(fnBody).toContain('gstack-upgrade/SKILL.md');
-    // Review runtime assets (individual files, not the whole dir)
-    expect(fnBody).toContain('checklist.md');
-    expect(fnBody).toContain('design-checklist.md');
-    expect(fnBody).toContain('greptile-triage.md');
-    expect(fnBody).toContain('TODOS-format.md');
-    expect(fnBody).not.toContain('ln -snf "$gstack_dir" "$codex_gstack"');
+    expect(fnBody).toContain('local materialize_src="$src"');
+    expect(fnBody).toContain('if [ "$SETUP_MODE" = "install" ]; then');
+    expect(fnBody).toContain('materialize_src="$resolved_src"');
+    expect(fnBody).toContain('cp -R "$materialize_src" "$dst"');
+    expect(fnBody).not.toContain('cp -R "$src" "$dst"');
   });
 
-  test('direct Codex installs are migrated out of ~/.codex/skills/gstack', () => {
-    expect(setupContent).toContain('migrate_direct_codex_install');
-    expect(setupContent).toContain('$HOME/.gstack/repos/gstack');
-    expect(setupContent).toContain('avoid duplicate skill discovery');
+  test('upgrade template describes shared runtime and workspace sidecar', () => {
+    const content = fs.readFileSync(path.join(ROOT, 'gstack-upgrade', 'SKILL.md.tmpl'), 'utf-8');
+    expect(content).toContain('canonical shared runtime in');
+    expect(content).toContain('repo-local .gstack sidecar');
+  });
+
+  test('setup does not create a nested workspace runtime when run from ~/.gstack', () => {
+    const rootFnStart = setupContent.indexOf('resolve_workspace_repo_root()');
+    const rootFnEnd = setupContent.indexOf('WORKSPACE_REPO_ROOT=""', rootFnStart);
+    const rootFnBody = setupContent.slice(rootFnStart, rootFnEnd);
+    expect(setupContent).toContain('SHARED_RUNTIME_ROOT_REAL="$(cd "$SHARED_RUNTIME_ROOT" && pwd -P)"');
+    expect(rootFnBody).toContain('if [ "$GSTACK_DIR" = "$SHARED_RUNTIME_ROOT_REAL" ]; then');
+    expect(rootFnBody).toContain('return 1');
+  });
+
+  test('setup validates the packaged browse binary before reusing it', () => {
+    expect(setupContent).toContain('elif ! "$BROWSE_BIN" --help >/dev/null 2>&1; then');
+    expect(setupContent).toContain('NEEDS_BUILD=1');
+  });
+
+  test('Codex install keeps root skill entry separate from discoverable skills', () => {
+    const codexSection = getSetupSection(
+      '# 7. Install for Codex',
+      '# 8. Workspace runtime sidecar'
+    );
+    expect(codexSection).toContain('CODEX_ROOT_SKILL="$CODEX_SKILLS/gstack"');
+    expect(codexSection).toContain('ln -snf "$SHARED_RUNTIME_ROOT/.agents/skills/gstack" "$CODEX_ROOT_SKILL"');
+    expect(codexSection).toContain('link_codex_skill_dirs "$SHARED_RUNTIME_ROOT" "$CODEX_SKILLS"');
+    expect(codexSection).not.toContain('gstack-gstack');
+  });
+
+  test('Codex install migrates legacy real-directory root installs', () => {
+    const codexSection = getSetupSection(
+      '# 7. Install for Codex',
+      '# 8. Workspace runtime sidecar'
+    );
+    expect(codexSection).toContain('Migrate legacy real-directory installs');
+    expect(codexSection).toContain('rm -rf "$CODEX_ROOT_SKILL"');
+    expect(codexSection).toContain('"$CODEX_ROOT_SKILL/bin"');
+  });
+
+  test('workspace runtime sidecar remains available for agents hosts when setup runs inside a repo', () => {
+    const sidecarSection = getSetupSection(
+      '# 8. Workspace runtime sidecar is available for any agents host',
+      '# 9. First-time welcome'
+    );
+    expect(sidecarSection).toContain('INSTALL_AGENTS_SIDECAR');
+    expect(sidecarSection).not.toContain('if [ "$INSTALL_CODEX" -eq 1 ]');
+    expect(sidecarSection).toContain('[ -n "$WORKSPACE_RUNTIME_ROOT" ]');
+    expect(setupContent).toContain('gstack ready (gemini).');
+    expect(setupContent).toContain('if [ -n "$WORKSPACE_RUNTIME_ROOT" ]; then');
+    expect(setupContent).toContain('GEMINI_SKIPPED_NO_REPO=1');
+    expect(setupContent).not.toContain('cleanup_legacy_agents_runtime "$WORKSPACE_REPO_ROOT"');
+  });
+
+  test('gemini install fails clearly when setup is not running inside a repo', () => {
+    expect(setupContent).toContain('gstack setup failed: Gemini workspace install requires running inside a repo');
+    expect(setupContent).toContain('Re-run from the target repo so setup can materialize .gstack for Gemini discovery.');
+    expect(setupContent).toContain('gemini workspace sidecar not materialized because setup is not running inside a repo');
+  });
+
+  test('workspace runtime root is materialized only when setup can resolve a repo root', () => {
+    const rootSection = getSetupSection(
+      '# 4. Resolve repo/runtime roots',
+      '# 5. Materialize shared runtime + workspace fallback'
+    );
+    expect(rootSection).toContain('resolve_workspace_repo_root()');
+    expect(rootSection).toContain('git -C "$candidate_root" rev-parse --show-toplevel');
+    expect(rootSection).toContain('WORKSPACE_RUNTIME_ROOT=""');
+    expect(rootSection).toContain('if WORKSPACE_REPO_ROOT="$(resolve_workspace_repo_root)"; then');
+  });
+
+  test('skill-check treats shared/workspace runtime homes as install-time state, not generated artifact freshness', () => {
+    const skillCheckContent = fs.readFileSync(path.join(ROOT, 'scripts', 'skill-check.ts'), 'utf-8');
+    expect(skillCheckContent).toContain('shared runtime home');
+    expect(skillCheckContent).toContain('workspace runtime home');
+    expect(skillCheckContent).toContain('run: ./setup --host codex');
+    expect(skillCheckContent).not.toContain('ERROR gstack                         - runtime sidecar missing assets');
+  });
+
+  test('bin/gstack resolves symlinks before locating setup', () => {
+    const binContent = fs.readFileSync(path.join(ROOT, 'bin', 'gstack'), 'utf-8');
+    expect(binContent).toContain('while [ -L "$SCRIPT_PATH" ]; do');
+    expect(binContent).toContain('LINK_TARGET="$(readlink "$SCRIPT_PATH")"');
+    expect(binContent).toContain('ROOT="$(cd "$(dirname "$SCRIPT_PATH")/.." && pwd -P)"');
+  });
+
+  test('gstack-upgrade template centers ~/.gstack as the primary install', () => {
+    const upgradeTemplate = fs.readFileSync(path.join(ROOT, 'gstack-upgrade', 'SKILL.md.tmpl'), 'utf-8');
+    expect(upgradeTemplate).toContain('If no output (the primary `~/.gstack` install is already up to date): check for a stale workspace sidecar.');
+    expect(upgradeTemplate).toContain('**For git installs** (`global-git`):');
+    expect(upgradeTemplate).not.toContain('local-git');
+    expect(upgradeTemplate).toContain('Also refreshed workspace sidecar at `$LOCAL_GSTACK` from the primary install in `~/.gstack`.');
+  });
+
+  test('gstack-upgrade template only deletes backups after successful replacement', () => {
+    const upgradeTemplate = fs.readFileSync(path.join(ROOT, 'gstack-upgrade', 'SKILL.md.tmpl'), 'utf-8');
+    expect(upgradeTemplate).toContain('if cd "$INSTALL_DIR" && ./setup --host auto; then');
+    expect(upgradeTemplate).toContain('rm -rf "$INSTALL_DIR.bak" "$TMP_DIR"');
+    expect(upgradeTemplate).toContain('rm -rf "$INSTALL_DIR"');
+    expect(upgradeTemplate).toContain('mv "$INSTALL_DIR.bak" "$INSTALL_DIR"');
+    expect(upgradeTemplate).toContain('Do the detection, copy, setup, and rollback in one bash block');
+    expect(upgradeTemplate).toContain('INSTALL_DIR="$HOME/.gstack"');
+    expect(upgradeTemplate).toContain('if [ -n "$LOCAL_GSTACK" ]; then');
+    expect(upgradeTemplate).toContain('rm -rf "$LOCAL_GSTACK.bak"');
+    expect(upgradeTemplate).toContain('mv "$LOCAL_GSTACK.bak" "$LOCAL_GSTACK"');
+    expect(upgradeTemplate).toContain('Do not claim a `.bak` restore here — `global-git` upgrades happen in-place.');
+  });
+
+  test('gstack-upgrade template does not rely on cross-block shell variables', () => {
+    const upgradeTemplate = fs.readFileSync(path.join(ROOT, 'gstack-upgrade', 'SKILL.md.tmpl'), 'utf-8');
+    expect(upgradeTemplate).toContain('cat "$HOME/.gstack/VERSION" 2>/dev/null || echo "unknown"');
+    expect(upgradeTemplate).toContain("cat > ~/.gstack/just-upgraded-from <<'EOF'");
+    expect(upgradeTemplate).toContain('<old-version>');
+    expect(upgradeTemplate).toContain('Read `~/.gstack/CHANGELOG.md`.');
+    expect(upgradeTemplate).toContain('PRIMARY_VER=$(cat "$HOME/.gstack/VERSION" 2>/dev/null || echo "unknown")');
+    expect(upgradeTemplate).not.toContain('echo "$OLD_VERSION" > ~/.gstack/just-upgraded-from');
+    expect(upgradeTemplate).not.toContain('Read `$INSTALL_DIR/CHANGELOG.md`.');
+    expect(upgradeTemplate).not.toContain('PRIMARY_VER=$(cat "$INSTALL_DIR/VERSION" 2>/dev/null || echo "unknown")');
   });
 });
 

@@ -5,8 +5,8 @@
  * Outputs the absolute path to the browse binary on stdout, or exits 1 if not found.
  */
 
-import { existsSync } from 'fs';
-import { join } from 'path';
+import { existsSync, readFileSync } from 'fs';
+import { join, dirname } from 'path';
 import { homedir } from 'os';
 
 // ─── Binary Discovery ───────────────────────────────────────────
@@ -24,12 +24,41 @@ function getGitRoot(): string | null {
   }
 }
 
+function readVersionHash(binaryPath: string): string | null {
+  try {
+    const versionPath = join(dirname(binaryPath), '.version');
+    return readFileSync(versionPath, 'utf-8').trim() || null;
+  } catch {
+    return null;
+  }
+}
+
+export function shouldUseWorkspaceBinary(workspaceVersion: string | null, sharedVersion: string | null): boolean {
+  if (!workspaceVersion || !sharedVersion) return false;
+  return workspaceVersion === sharedVersion;
+}
+
+function isValidatedWorkspaceBinary(workspace: string, shared: string): boolean {
+  return shouldUseWorkspaceBinary(readVersionHash(workspace), readVersionHash(shared));
+}
+
 export function locateBinary(): string | null {
   const root = getGitRoot();
   const home = homedir();
+  const workspace = root ? join(root, '.gstack', 'browse', 'dist', 'browse') : null;
+  const shared = join(home, '.gstack', 'browse', 'dist', 'browse');
   const markers = ['.codex', '.agents', '.claude'];
 
-  // Workspace-local takes priority (for development)
+  if (workspace && existsSync(workspace)) {
+    if (!existsSync(shared)) return workspace;
+    if (isValidatedWorkspaceBinary(workspace, shared)) {
+      return workspace;
+    }
+  }
+
+  if (existsSync(shared)) return shared;
+
+  // Legacy fallback for older installs
   if (root) {
     for (const m of markers) {
       const local = join(root, m, 'skills', 'gstack', 'browse', 'dist', 'browse');
@@ -37,7 +66,6 @@ export function locateBinary(): string | null {
     }
   }
 
-  // Global fallback
   for (const m of markers) {
     const global = join(home, m, 'skills', 'gstack', 'browse', 'dist', 'browse');
     if (existsSync(global)) return global;

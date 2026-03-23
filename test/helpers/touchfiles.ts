@@ -6,6 +6,7 @@
  * dependencies were modified. Override with EVALS_ALL=1 to run everything.
  */
 
+// @ts-nocheck -- Helper runs under Bun, but repo does not configure editor typings for Node built-ins.
 import { spawnSync } from 'child_process';
 
 // --- Glob matching ---
@@ -114,7 +115,7 @@ export const E2E_TOUCHFILES: Record<string, string[]> = {
   'design-review-fix':              ['design-review/**', 'browse/src/**', 'scripts/gen-skill-docs.ts'],
 
   // gstack-upgrade
-  'gstack-upgrade-happy-path': ['gstack-upgrade/**'],
+  'gstack-upgrade-happy-path': ['gstack-upgrade/**', 'test/helpers/session-runner.ts'],
 
   // Deploy skills
   'land-and-deploy-workflow':   ['land-and-deploy/**', 'scripts/gen-skill-docs.ts'],
@@ -180,7 +181,7 @@ export const LLM_JUDGE_TOUCHFILES: Record<string, string[]> = {
   // Other skills
   'retro/SKILL.md instructions':          ['retro/SKILL.md', 'retro/SKILL.md.tmpl'],
   'qa-only/SKILL.md workflow':            ['qa-only/SKILL.md', 'qa-only/SKILL.md.tmpl'],
-  'gstack-upgrade/SKILL.md upgrade flow': ['gstack-upgrade/SKILL.md', 'gstack-upgrade/SKILL.md.tmpl'],
+  'gstack-upgrade/SKILL.md upgrade flow': ['gstack-upgrade/SKILL.md', 'gstack-upgrade/SKILL.md.tmpl', 'scripts/host-registry.ts'],
 };
 
 /**
@@ -193,6 +194,8 @@ export const GLOBAL_TOUCHFILES = [
   'test/helpers/eval-store.ts',
   'test/helpers/llm-judge.ts',
   'scripts/gen-skill-docs.ts',
+  'scripts/host-registry.ts',
+  'setup',
   'test/helpers/touchfiles.ts',
   'browse/test/test-server.ts',
 ];

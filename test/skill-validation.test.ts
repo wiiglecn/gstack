@@ -1015,12 +1015,12 @@ describe('gstack-slug', () => {
     expect(output).toMatch(/^BRANCH=.+/m);
   });
 
-  test('no templates or bin scripts use source process substitution for gstack-slug', () => {
+  test('no tracked templates or bin scripts use source process substitution for gstack-slug', () => {
     const result = Bun.spawnSync(
-      ['grep', '-r', 'source <(.*gstack-slug', '--include=*.tmpl', '--include=gstack-review-*', '.'],
+      ['git', 'grep', '-n', 'source <(.*gstack-slug', '--', '*.tmpl', 'bin/gstack-review-*'],
       { cwd: ROOT, stdout: 'pipe', stderr: 'pipe' }
     );
-    // grep returns exit code 1 when no matches found — that's what we want
+    // git grep returns exit code 1 when no matches found — that's what we want
     expect(result.stdout.toString().trim()).toBe('');
   });
 });
